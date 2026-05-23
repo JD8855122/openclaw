@@ -50,6 +50,12 @@ type DoctorHealthContribution = FlowContribution & {
   run: (ctx: DoctorHealthFlowContext) => Promise<void>;
 };
 
+const STRUCTURED_REPAIR_CHECK_IDS = new Set([
+  "core/doctor/startup-channel-maintenance",
+  "core/doctor/systemd-linger",
+  "core/doctor/shell-completion",
+]);
+
 function isUpdateDoctorRun(env: NodeJS.ProcessEnv | Record<string, string | undefined>): boolean {
   const value = env.OPENCLAW_UPDATE_IN_PROGRESS;
   return value === "1" || value === "true";
@@ -238,12 +244,9 @@ async function runCommandOwnerHealth(ctx: DoctorHealthFlowContext): Promise<void
 }
 
 async function runStructuredHealthRepairs(ctx: DoctorHealthFlowContext): Promise<void> {
-  if (!ctx.prompter.shouldRepair) {
-    return;
-  }
   const { registerCoreHealthChecks } = await import("./doctor-core-checks.js");
   const { registerBundledHealthChecks } = await import("./bundled-health-checks.js");
-  const { runDoctorHealthRepairs } = await import("./doctor-repair-flow.js");
+  const { listHealthChecks } = await import("./health-check-registry.js");
   const { resolveAgentWorkspaceDir, resolveDefaultAgentId } =
     await import("../agents/agent-scope.js");
   const { note } = await import("../terminal/note.js");
@@ -251,13 +254,54 @@ async function runStructuredHealthRepairs(ctx: DoctorHealthFlowContext): Promise
   registerCoreHealthChecks();
   const workspaceDir = resolveAgentWorkspaceDir(ctx.cfg, resolveDefaultAgentId(ctx.cfg));
   registerBundledHealthChecks({ cfg: ctx.cfg, cwd: workspaceDir });
-  const result = await runDoctorHealthRepairs({
-    mode: "fix",
-    runtime: ctx.runtime,
-    cfg: ctx.cfg,
-    cwd: workspaceDir,
-    configPath: ctx.configPath,
-  });
+  const registeredChecks = listHealthChecks();
+  const structuredChecks = registeredChecks.filter((check) =>
+    STRUCTURED_REPAIR_CHECK_IDS.has(check.id),
+  );
+  if (!ctx.prompter.shouldRepair) {
+    const { runDoctorLintChecks } = await import("./doctor-lint-flow.js");
+    const result = await runDoctorLintChecks(
+      {
+        mode: "doctor",
+        runtime: ctx.runtime,
+        cfg: ctx.cfg,
+        cwd: workspaceDir,
+        configPath: ctx.configPath,
+        doctor: {
+          options: {
+            nonInteractive: ctx.options.nonInteractive,
+          },
+          confirm: (params) => ctx.prompter.confirm(params),
+        },
+        env: ctx.env ?? process.env,
+      },
+      { checks: structuredChecks },
+    );
+    if (result.findings.length > 0) {
+      note(result.findings.map(formatStructuredHealthFinding).join("\n"), "Doctor findings");
+    }
+    return;
+  }
+  const { runDoctorHealthRepairs } = await import("./doctor-repair-flow.js");
+  const result = await runDoctorHealthRepairs(
+    {
+      mode: "fix",
+      runtime: ctx.runtime,
+      cfg: ctx.cfg,
+      cwd: workspaceDir,
+      configPath: ctx.configPath,
+      doctor: {
+        options: {
+          nonInteractive: ctx.options.nonInteractive,
+        },
+        confirm: (params) => ctx.prompter.confirm(params),
+      },
+      env: ctx.env ?? process.env,
+    },
+    {
+      checks: registeredChecks,
+    },
+  );
   ctx.cfg = result.config;
   if (result.changes.length > 0) {
     note(result.changes.join("\n"), "Doctor changes");
@@ -265,6 +309,12 @@ async function runStructuredHealthRepairs(ctx: DoctorHealthFlowContext): Promise
   if (result.warnings.length > 0) {
     note(result.warnings.join("\n"), "Doctor warnings");
   }
+}
+
+function formatStructuredHealthFinding(finding: { message: string; fixHint?: string }): string {
+  return finding.fixHint
+    ? `- ${finding.message}\n  Fix: ${finding.fixHint}`
+    : `- ${finding.message}`;
 }
 
 async function runClaudeCliHealth(ctx: DoctorHealthFlowContext): Promise<void> {
@@ -449,17 +499,6 @@ async function runGatewayServicesHealth(ctx: DoctorHealthFlowContext): Promise<v
   await noteMacLaunchctlGatewayEnvOverrides(ctx.cfg);
 }
 
-async function runStartupChannelMaintenanceHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { maybeRunDoctorStartupChannelMaintenance } =
-    await import("./doctor-startup-channel-maintenance.js");
-  await maybeRunDoctorStartupChannelMaintenance({
-    cfg: ctx.cfg,
-    env: process.env,
-    runtime: ctx.runtime,
-    shouldRepair: ctx.prompter.shouldRepair,
-  });
-}
-
 async function runSecurityHealth(ctx: DoctorHealthFlowContext): Promise<void> {
   const { noteSecurityWarnings } = await import("../commands/doctor-security.js");
   await noteSecurityWarnings(ctx.cfg);
@@ -524,39 +563,6 @@ async function runHooksModelHealth(ctx: DoctorHealthFlowContext): Promise<void> 
   }
 }
 
-async function runSystemdLingerHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  if (
-    ctx.options.nonInteractive === true ||
-    process.platform !== "linux" ||
-    resolveDoctorMode(ctx.cfg) !== "local"
-  ) {
-    return;
-  }
-  const { resolveGatewayService } = await import("../daemon/service.js");
-  const { ensureSystemdUserLingerInteractive } = await import("../commands/systemd-linger.js");
-  const { note } = await import("../terminal/note.js");
-  const service = resolveGatewayService();
-  let loaded = false;
-  try {
-    loaded = await service.isLoaded({ env: process.env });
-  } catch {
-    loaded = false;
-  }
-  if (!loaded) {
-    return;
-  }
-  await ensureSystemdUserLingerInteractive({
-    runtime: ctx.runtime,
-    prompter: {
-      confirm: async (p) => ctx.prompter.confirm(p),
-      note,
-    },
-    reason:
-      "Gateway runs as a systemd user service. Without lingering, systemd stops the user session on logout/idle and kills the Gateway.",
-    requireConfirm: true,
-  });
-}
-
 async function runWorkspaceStatusHealth(ctx: DoctorHealthFlowContext): Promise<void> {
   const { noteWorkspaceStatus } = await import("../commands/doctor-workspace-status.js");
   noteWorkspaceStatus(ctx.cfg);
@@ -573,13 +579,6 @@ async function runSkillsHealth(ctx: DoctorHealthFlowContext): Promise<void> {
 async function runBootstrapSizeHealth(ctx: DoctorHealthFlowContext): Promise<void> {
   const { noteBootstrapFileSize } = await import("../commands/doctor-bootstrap-size.js");
   await noteBootstrapFileSize(ctx.cfg);
-}
-
-async function runShellCompletionHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { doctorShellCompletion } = await import("../commands/doctor-completion.js");
-  await doctorShellCompletion(ctx.runtime, ctx.prompter, {
-    nonInteractive: ctx.options.nonInteractive,
-  });
 }
 
 async function runGatewayHealthChecks(ctx: DoctorHealthFlowContext): Promise<void> {
@@ -766,11 +765,6 @@ export function resolveDoctorHealthContributions(): DoctorHealthContribution[] {
       run: runCommandOwnerHealth,
     }),
     createDoctorHealthContribution({
-      id: "doctor:structured-health-repairs",
-      label: "Structured health repairs",
-      run: runStructuredHealthRepairs,
-    }),
-    createDoctorHealthContribution({
       id: "doctor:legacy-state",
       label: "Legacy state",
       healthCheckIds: ["core/doctor/legacy-state"],
@@ -839,9 +833,9 @@ export function resolveDoctorHealthContributions(): DoctorHealthContribution[] {
       run: runGatewayServicesHealth,
     }),
     createDoctorHealthContribution({
-      id: "doctor:startup-channel-maintenance",
-      label: "Startup channel maintenance",
-      run: runStartupChannelMaintenanceHealth,
+      id: "doctor:structured-health-repairs",
+      label: "Structured health repairs",
+      run: runStructuredHealthRepairs,
     }),
     createDoctorHealthContribution({
       id: "doctor:security",
@@ -868,11 +862,6 @@ export function resolveDoctorHealthContributions(): DoctorHealthContribution[] {
       run: runHooksModelHealth,
     }),
     createDoctorHealthContribution({
-      id: "doctor:systemd-linger",
-      label: "systemd linger",
-      run: runSystemdLingerHealth,
-    }),
-    createDoctorHealthContribution({
       id: "doctor:workspace-status",
       label: "Workspace status",
       healthCheckIds: ["core/doctor/workspace-status"],
@@ -889,11 +878,6 @@ export function resolveDoctorHealthContributions(): DoctorHealthContribution[] {
       label: "Bootstrap size",
       healthCheckIds: ["core/doctor/bootstrap-size"],
       run: runBootstrapSizeHealth,
-    }),
-    createDoctorHealthContribution({
-      id: "doctor:shell-completion",
-      label: "Shell completion",
-      run: runShellCompletionHealth,
     }),
     createDoctorHealthContribution({
       id: "doctor:gateway-health",

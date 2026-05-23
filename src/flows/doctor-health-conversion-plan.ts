@@ -52,12 +52,6 @@ export const doctorHealthConversionRules = [
     rule: "Keep as config-only owner finding.",
   },
   {
-    contributionId: "doctor:structured-health-repairs",
-    conversion: "terminal-side-effect",
-    target: ["doctor-health-repair-runner"],
-    rule: "Delete this bridge after converted checks are registered directly; repair orchestration belongs outside the contribution list.",
-  },
-  {
     contributionId: "doctor:legacy-state",
     conversion: "repair-backed-detect",
     target: ["core/doctor/legacy-state"],
@@ -144,10 +138,15 @@ export const doctorHealthConversionRules = [
     rule: "Model scans as findings; repair service config only when repair policy permits.",
   },
   {
-    contributionId: "doctor:startup-channel-maintenance",
-    conversion: "repair-backed-detect",
-    target: ["core/doctor/startup-channel-maintenance"],
-    rule: "Detect startup channel maintenance work and run repair through the existing maintenance helper.",
+    contributionId: "doctor:structured-health-repairs",
+    conversion: "terminal-side-effect",
+    target: [
+      "doctor-health-repair-runner",
+      "core/doctor/startup-channel-maintenance",
+      "core/doctor/systemd-linger",
+      "core/doctor/shell-completion",
+    ],
+    rule: "Bridge converted repair checks through the shared runner after Gateway service repair; delete this bridge after converted checks are registered directly.",
   },
   {
     contributionId: "doctor:security",
@@ -174,12 +173,6 @@ export const doctorHealthConversionRules = [
     rule: "Detect allowlist/catalog issues for hooks.gmail.model as config findings.",
   },
   {
-    contributionId: "doctor:systemd-linger",
-    conversion: "interactive-maintenance",
-    target: ["core/doctor/systemd-linger"],
-    rule: "Detect missing linger as a Linux-only finding; interactive enablement remains a repair prompt.",
-  },
-  {
     contributionId: "doctor:workspace-status",
     conversion: "already-detect",
     target: ["core/doctor/workspace-status"],
@@ -196,12 +189,6 @@ export const doctorHealthConversionRules = [
     conversion: "detect-only",
     target: ["core/doctor/bootstrap-size"],
     rule: "Return oversized bootstrap files as path findings.",
-  },
-  {
-    contributionId: "doctor:shell-completion",
-    conversion: "interactive-maintenance",
-    target: ["core/doctor/shell-completion"],
-    rule: "Detect stale/missing completion setup; repair can delegate to completion installer when interactive.",
   },
   {
     contributionId: "doctor:gateway-health",

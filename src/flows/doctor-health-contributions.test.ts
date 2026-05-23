@@ -8,6 +8,13 @@ import {
 
 const mocks = vi.hoisted(() => ({
   maybeRunConfiguredPluginInstallReleaseStep: vi.fn(),
+  registerCoreHealthChecks: vi.fn(),
+  registerBundledHealthChecks: vi.fn(),
+  runDoctorHealthRepairs: vi.fn(),
+  runDoctorLintChecks: vi.fn(),
+  listHealthChecks: vi.fn(),
+  resolveAgentWorkspaceDir: vi.fn(() => "/tmp/openclaw-workspace"),
+  resolveDefaultAgentId: vi.fn(() => "default"),
   note: vi.fn(),
   replaceConfigFile: vi.fn().mockResolvedValue(undefined),
   readConfigFileSnapshot: vi.fn().mockResolvedValue({
@@ -24,6 +31,31 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("../commands/doctor/shared/release-configured-plugin-installs.js", () => ({
   maybeRunConfiguredPluginInstallReleaseStep: mocks.maybeRunConfiguredPluginInstallReleaseStep,
+}));
+
+vi.mock("./doctor-core-checks.js", () => ({
+  registerCoreHealthChecks: mocks.registerCoreHealthChecks,
+}));
+
+vi.mock("./bundled-health-checks.js", () => ({
+  registerBundledHealthChecks: mocks.registerBundledHealthChecks,
+}));
+
+vi.mock("./doctor-repair-flow.js", () => ({
+  runDoctorHealthRepairs: mocks.runDoctorHealthRepairs,
+}));
+
+vi.mock("./doctor-lint-flow.js", () => ({
+  runDoctorLintChecks: mocks.runDoctorLintChecks,
+}));
+
+vi.mock("./health-check-registry.js", () => ({
+  listHealthChecks: mocks.listHealthChecks,
+}));
+
+vi.mock("../agents/agent-scope.js", () => ({
+  resolveAgentWorkspaceDir: mocks.resolveAgentWorkspaceDir,
+  resolveDefaultAgentId: mocks.resolveDefaultAgentId,
 }));
 
 vi.mock("../terminal/note.js", () => ({
@@ -86,6 +118,38 @@ function buildDoctorPrompter(shouldRepair: boolean): DoctorPrompter {
 describe("doctor health contributions", () => {
   beforeEach(() => {
     mocks.maybeRunConfiguredPluginInstallReleaseStep.mockReset();
+    mocks.registerCoreHealthChecks.mockReset();
+    mocks.registerBundledHealthChecks.mockReset();
+    mocks.runDoctorHealthRepairs.mockReset();
+    mocks.runDoctorHealthRepairs.mockResolvedValue({
+      config: {},
+      findings: [],
+      remainingFindings: [],
+      changes: [],
+      warnings: [],
+      diffs: [],
+      effects: [],
+      checksRun: 0,
+      checksRepaired: 0,
+      checksValidated: 0,
+    });
+    mocks.runDoctorLintChecks.mockReset();
+    mocks.runDoctorLintChecks.mockResolvedValue({
+      findings: [],
+      checksRun: 0,
+      checksSkipped: 0,
+    });
+    mocks.listHealthChecks.mockReset();
+    mocks.listHealthChecks.mockReturnValue([
+      { id: "core/doctor/startup-channel-maintenance" },
+      { id: "core/doctor/systemd-linger" },
+      { id: "core/doctor/shell-completion" },
+      { id: "core/doctor/unrelated" },
+    ]);
+    mocks.resolveAgentWorkspaceDir.mockReset();
+    mocks.resolveAgentWorkspaceDir.mockReturnValue("/tmp/openclaw-workspace");
+    mocks.resolveDefaultAgentId.mockReset();
+    mocks.resolveDefaultAgentId.mockReturnValue("default");
     mocks.note.mockReset();
     mocks.readConfigFileSnapshot.mockReset();
     mocks.readConfigFileSnapshot.mockResolvedValue({
@@ -202,11 +266,139 @@ describe("doctor health contributions", () => {
     const ids = resolveDoctorHealthContributions().map((entry) => entry.id);
 
     expect(ids.indexOf("doctor:structured-health-repairs")).toBeGreaterThan(-1);
+    expect(ids.indexOf("doctor:gateway-services")).toBeLessThan(
+      ids.indexOf("doctor:structured-health-repairs"),
+    );
     expect(ids.indexOf("doctor:structured-health-repairs")).toBeLessThan(
       ids.indexOf("doctor:skills"),
     );
     expect(ids.indexOf("doctor:structured-health-repairs")).toBeLessThan(
       ids.indexOf("doctor:write-config"),
+    );
+  });
+
+  it("leaves startup channel maintenance owned by structured repairs", () => {
+    const ids = resolveDoctorHealthContributions().map((entry) => entry.id);
+
+    expect(ids).not.toContain("doctor:startup-channel-maintenance");
+  });
+
+  it("leaves converted shell completion and systemd linger owned by structured repairs", () => {
+    const ids = resolveDoctorHealthContributions().map((entry) => entry.id);
+
+    expect(ids).not.toContain("doctor:shell-completion");
+    expect(ids).not.toContain("doctor:systemd-linger");
+  });
+
+  it("passes doctor options, confirmer, env, and all checks into structured repairs", async () => {
+    const contribution = requireDoctorContribution("doctor:structured-health-repairs");
+    const prompter = buildDoctorPrompter(true);
+    const env = { OPENCLAW_TEST: "1" };
+    const cfg = {};
+    mocks.runDoctorHealthRepairs.mockResolvedValueOnce({
+      config: { gateway: { mode: "local" } },
+      findings: [],
+      remainingFindings: [],
+      changes: ["changed"],
+      warnings: ["warned"],
+      diffs: [],
+      effects: [],
+      checksRun: 1,
+      checksRepaired: 1,
+      checksValidated: 1,
+    });
+    const ctx = {
+      cfg,
+      configResult: { cfg },
+      sourceConfigValid: true,
+      prompter,
+      runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
+      options: { nonInteractive: true },
+      cfgForPersistence: {},
+      configPath: "/tmp/fake-openclaw.json",
+      env,
+    } as Parameters<(typeof contribution)["run"]>[0];
+
+    await contribution.run(ctx);
+
+    expect(mocks.runDoctorHealthRepairs).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cfg,
+        env,
+        configPath: "/tmp/fake-openclaw.json",
+        cwd: "/tmp/openclaw-workspace",
+        doctor: {
+          options: {
+            nonInteractive: true,
+          },
+          confirm: expect.any(Function),
+        },
+      }),
+      expect.any(Object),
+    );
+    const repairCtx = mocks.runDoctorHealthRepairs.mock.calls[0]?.[0];
+    await expect(
+      repairCtx.doctor.confirm({ message: "Confirm?", initialValue: true }),
+    ).resolves.toBe(true);
+    expect(mocks.runDoctorHealthRepairs.mock.calls[0]?.[1]).toEqual({
+      checks: [
+        { id: "core/doctor/startup-channel-maintenance" },
+        { id: "core/doctor/systemd-linger" },
+        { id: "core/doctor/shell-completion" },
+        { id: "core/doctor/unrelated" },
+      ],
+    });
+    expect(ctx.cfg).toEqual({ gateway: { mode: "local" } });
+    expect(mocks.note).toHaveBeenCalledWith("changed", "Doctor changes");
+    expect(mocks.note).toHaveBeenCalledWith("warned", "Doctor warnings");
+  });
+
+  it("reports converted structured findings during non-repair doctor runs", async () => {
+    const contribution = requireDoctorContribution("doctor:structured-health-repairs");
+    mocks.runDoctorLintChecks.mockResolvedValueOnce({
+      findings: [
+        {
+          checkId: "core/doctor/shell-completion",
+          severity: "info",
+          message: "Shell completion is not installed.",
+          fixHint: "Run `openclaw doctor --fix`.",
+        },
+      ],
+      checksRun: 3,
+      checksSkipped: 0,
+    });
+    const ctx = {
+      cfg: {},
+      configResult: { cfg: {} },
+      sourceConfigValid: true,
+      prompter: buildDoctorPrompter(false),
+      runtime: { log: vi.fn(), error: vi.fn(), exit: vi.fn() },
+      options: { nonInteractive: false },
+      cfgForPersistence: {},
+      configPath: "/tmp/fake-openclaw.json",
+      env: { OPENCLAW_TEST: "1" },
+    } as Parameters<(typeof contribution)["run"]>[0];
+
+    await contribution.run(ctx);
+
+    expect(mocks.runDoctorHealthRepairs).not.toHaveBeenCalled();
+    expect(mocks.runDoctorLintChecks).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "doctor",
+        cfg: {},
+        env: { OPENCLAW_TEST: "1" },
+      }),
+      {
+        checks: [
+          { id: "core/doctor/startup-channel-maintenance" },
+          { id: "core/doctor/systemd-linger" },
+          { id: "core/doctor/shell-completion" },
+        ],
+      },
+    );
+    expect(mocks.note).toHaveBeenCalledWith(
+      "- Shell completion is not installed.\n  Fix: Run `openclaw doctor --fix`.",
+      "Doctor findings",
     );
   });
 
